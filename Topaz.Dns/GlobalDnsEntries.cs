@@ -9,23 +9,26 @@ public record GlobalDnsEntries
         new Dictionary<string, IDictionary<string, List<DnsEntry>>>();
 
     private static ITopazLogger? _logger;
+    private static readonly object FileLock = new();
 
     public static ITopazLogger ConfigureLogger(ITopazLogger logger) => _logger = logger;
 
     public static void AddEntry(string serviceName, Guid subscriptionIdentifier, string? resourceGroupIdentifier,
         string instanceName)
     {
-        _logger?.LogDebug(nameof(GlobalDnsEntries), nameof(AddEntry), "Adding entry for `{0}`, `{1}`, `{2}`...",
-            serviceName, resourceGroupIdentifier!, instanceName);
-
-        var existingEntry = GetEntry(serviceName, instanceName);
-        if (existingEntry != null)
+        lock (FileLock)
         {
-            throw new InvalidOperationException(
-                $"Service {serviceName} entry with key {instanceName} already exists ({existingEntry.Value.subscription}:{existingEntry.Value.resourceGroup})");
-        }
+            _logger?.LogDebug(nameof(GlobalDnsEntries), nameof(AddEntry), "Adding entry for `{0}`, `{1}`, `{2}`...",
+                serviceName, resourceGroupIdentifier!, instanceName);
 
-        var entries = GetDnsEntriesFromFile();
+            var existingEntry = GetEntry(serviceName, instanceName);
+            if (existingEntry != null)
+            {
+                throw new InvalidOperationException(
+                    $"Service {serviceName} entry with key {instanceName} already exists ({existingEntry.Value.subscription}:{existingEntry.Value.resourceGroup})");
+            }
+
+            var entries = GetDnsEntriesFromFile();
 
         if (entries == null) throw new InvalidOperationException();
         if (entries.Services.TryGetValue(serviceName, out var value))
@@ -64,41 +67,64 @@ public record GlobalDnsEntries
             };
         }
 
-        File.WriteAllText(GlobalSettings.GlobalDnsEntriesFilePath,
-            JsonSerializer.Serialize(entries, GlobalSettings.JsonOptionsCli));
+            AtomicWrite(JsonSerializer.Serialize(entries, GlobalSettings.JsonOptionsCli));
+        }
     }
 
     private static GlobalDnsEntries? GetDnsEntriesFromFile()
     {
-        if (!File.Exists(GlobalSettings.GlobalDnsEntriesFilePath))
+        lock (FileLock)
         {
-            var emulatorDir = Path.GetDirectoryName(GlobalSettings.GlobalDnsEntriesFilePath);
-            if (!string.IsNullOrEmpty(emulatorDir) && !Directory.Exists(emulatorDir))
-                Directory.CreateDirectory(emulatorDir);
+            if (!File.Exists(GlobalSettings.GlobalDnsEntriesFilePath))
+            {
+                var emulatorDir = Path.GetDirectoryName(GlobalSettings.GlobalDnsEntriesFilePath);
+                if (!string.IsNullOrEmpty(emulatorDir) && !Directory.Exists(emulatorDir))
+                    Directory.CreateDirectory(emulatorDir);
 
-            File.WriteAllText(GlobalSettings.GlobalDnsEntriesFilePath,
-                JsonSerializer.Serialize(new GlobalDnsEntries()));
+                AtomicWrite(JsonSerializer.Serialize(new GlobalDnsEntries()));
+            }
+
+            var file = File.ReadAllText(GlobalSettings.GlobalDnsEntriesFilePath);
+            if (string.IsNullOrWhiteSpace(file))
+            {
+                _logger?.LogDebug(nameof(GlobalDnsEntries), nameof(GetDnsEntriesFromFile), "DNS file didn't exist and was created by the DNS itself.");
+                AtomicWrite(JsonSerializer.Serialize(new GlobalDnsEntries()));
+                return new GlobalDnsEntries();
+            }
+
+            try
+            {
+                return JsonSerializer.Deserialize<GlobalDnsEntries>(file, GlobalSettings.JsonOptions);
+            }
+            catch (JsonException ex)
+            {
+                _logger?.LogError(nameof(GlobalDnsEntries), nameof(GetDnsEntriesFromFile), "Failed to deserialize DNS entries file. Reason: `{0}`, Content: `{1}`", ex.Message, file);
+                throw;
+            }
+        }
+    }
+    
+    /// <summary>
+    /// Writes content to a unique temporary file in the global DNS entries directory,
+    /// then moves it to the configured path, overwriting any existing file.
+    /// </summary>
+    /// <param name="content">The serialized DNS entries to write.</param>
+    /// <remarks>
+    /// Creates the destination directory if needed. Callers must hold <see cref="FileLock"/>
+    /// to synchronize access within this process. File system errors propagate to the caller;
+    /// a failed write or move may leave the temporary file behind.
+    /// </remarks>
+    private static void AtomicWrite(string content)
+    {
+        var directory = Path.GetDirectoryName(GlobalSettings.GlobalDnsEntriesFilePath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
         }
 
-        var file = File.ReadAllText(GlobalSettings.GlobalDnsEntriesFilePath);
-        if (string.IsNullOrWhiteSpace(file))
-        {
-            _logger?.LogDebug(nameof(GlobalDnsEntries), nameof(GetDnsEntriesFromFile), "DNS file didn't exist and was created by the DNS itself.");
-            File.WriteAllText(GlobalSettings.GlobalDnsEntriesFilePath,
-                JsonSerializer.Serialize(new GlobalDnsEntries()));
-            return new GlobalDnsEntries();
-        }
-
-        try
-        {
-            var entries = JsonSerializer.Deserialize<GlobalDnsEntries>(file, GlobalSettings.JsonOptions);
-            return entries;
-        }
-        catch (JsonException ex)
-        {
-            _logger?.LogError(nameof(GlobalDnsEntries), nameof(GetDnsEntriesFromFile), "Failed to deserialize DNS entries file. Reason: `{0}`, Content: `{1}`", ex.Message, file);
-            throw;
-        }
+        var tempPath = $"{GlobalSettings.GlobalDnsEntriesFilePath}.{Guid.NewGuid():N}.tmp";
+        File.WriteAllText(tempPath, content);
+        File.Move(tempPath, GlobalSettings.GlobalDnsEntriesFilePath, overwrite: true);
     }
 
     private static string GetHierarchyValue(Guid subscriptionIdentifier, string? resourceGroupIdentifier)
@@ -141,9 +167,11 @@ public record GlobalDnsEntries
     public static void DeleteEntry(string serviceName, Guid subscriptionIdentifier, string? resourceGroupIdentifier,
         string? instanceName, bool softDelete = false)
     {
-        var entries = GetDnsEntriesFromFile();
-        if (entries == null) throw new InvalidOperationException();
-        if (!entries.Services.TryGetValue(serviceName, out var globalServiceEntries)) return;
+        lock (FileLock)
+        {
+            var entries = GetDnsEntriesFromFile();
+            if (entries == null) throw new InvalidOperationException();
+            if (!entries.Services.TryGetValue(serviceName, out var globalServiceEntries)) return;
 
         var entryKey = GetHierarchyValue(subscriptionIdentifier, resourceGroupIdentifier);
         if (!softDelete)
@@ -183,8 +211,9 @@ public record GlobalDnsEntries
             entries.Services.Remove(GetHierarchyValue(subscriptionIdentifier, resourceGroupIdentifier));
         }
 
-        var newEntries = JsonSerializer.Serialize(entries, GlobalSettings.JsonOptionsCli);
-        File.WriteAllText(GlobalSettings.GlobalDnsEntriesFilePath, newEntries);
+            var newEntries = JsonSerializer.Serialize(entries, GlobalSettings.JsonOptionsCli);
+            AtomicWrite(newEntries);
+        }
     }
 
     public static bool IsSoftDeleted(string serviceName, string instanceName)
@@ -212,7 +241,9 @@ public record GlobalDnsEntries
 
     public static void RecoverEntry(string serviceName, string instanceName)
     {
-        var entries = GetDnsEntriesFromFile();
+        lock (FileLock)
+        {
+            var entries = GetDnsEntriesFromFile();
 
         if (entries == null) throw new InvalidOperationException();
         if (!entries.Services.TryGetValue(serviceName, out var globalServiceEntries)) return;
@@ -226,8 +257,8 @@ public record GlobalDnsEntries
 
         existingEntry.SoftDeleted = false;
 
-        File.WriteAllText(GlobalSettings.GlobalDnsEntriesFilePath,
-            JsonSerializer.Serialize(entries, GlobalSettings.JsonOptionsCli));
+            AtomicWrite(JsonSerializer.Serialize(entries, GlobalSettings.JsonOptionsCli));
+        }
     }
 }
 
